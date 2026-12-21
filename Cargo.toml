@@ -1,0 +1,24 @@
+[package]
+name = "hermes_watch"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
+log = "0.4"
+jni = "0.22"
+ndk = { version = "0.9", features = ["nativewindow"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+serde_json = "1"
+ab_glyph = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

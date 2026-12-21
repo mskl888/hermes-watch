@@ -1,0 +1,8 @@
+# 编译产物（target/ 里的 .so、打包出的 APK 已注入真 API key，绝不能上传泄露）
+/target/
+/stage/
+*.apk
+*.apk.idsig
+
+# 本地签名密钥
+debug.keystore
