@@ -1,5 +1,5 @@
 //! Hermes 手表语音对讲客户端 —— 连续对讲 + 聊天记忆
-//! 链路：持续录音 + VAD 静音断句 → 排队 → 火山 ASR（音频理解）→ chat（带历史上下文）→ 火山 TTS（文生音频）→ 蓝牙耳机播报
+//! 链路：持续录音 + VAD 静音断句 → 排队 → 本地 SenseVoice 识别（离线，失败回云端）→ chat（带历史上下文）→ 本地 VITS 朗读（离线，失败回云端）→ 蓝牙耳机播报
 //! 界面：圆屏气泡聊天（用户/ AI 两色交替）+ 右下角状态点 + 可上下翻页
 //! 全程纯 Rust + JNI（AudioRecord / AudioTrack / AudioManager SCO / ab_glyph）。
 //! 单进程单 worker：录音输入不中断、句子排队串行处理，保证永远只有一个声音。
@@ -14,6 +14,7 @@ use jni::sys::jobject;
 use jni::{jni_sig, jni_str, JavaVM};
 use std::cell::Cell;
 use std::io::Read;
+use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,13 +39,36 @@ static CUR_MODEL: AtomicU32 = AtomicU32::new(0); // 当前可用模型索引，�
 const RATE_REC: i32 = 16000; // 录音采样率
 const RATE_PLAY: i32 = 24000; // TTS PCM 采样率
 
+// 本地离线 ASR/TTS：FFI 到 jni/sherpa_wrap.c 编译出的 libsherpa_wrap.so（sherpa-onnx SenseVoice + VITS）
+#[link(name = "sherpa_wrap")]
+unsafe extern "C" {
+    fn sherpa_asr_new(model_dir: *const c_char, threads: c_int) -> *mut c_void;
+    fn sherpa_asr_transcribe(
+        handle: *mut c_void,
+        samples: *const f32,
+        n: c_int,
+        sample_rate: c_int,
+    ) -> *mut c_char;
+    fn sherpa_asr_free_text(text: *mut c_char);
+    // 本地离线 TTS（sherpa-onnx VITS piper 中文）
+    fn sherpa_tts_new(tts_dir: *const c_char, threads: c_int) -> *mut c_void;
+    fn sherpa_tts_generate(
+        handle: *mut c_void,
+        text: *const c_char,
+        speed: f32,
+        out_n: *mut c_int,
+        out_rate: *mut c_int,
+    ) -> *mut f32;
+    fn sherpa_tts_free_samples(samples: *mut f32);
+}
+
 const SYSTEM_PROMPT: &str = "你是手表上的语音助手。回答必须非常简短、直接、口语化，直奔要害，一句话说清。不要铺垫、不要客套、不要寒暄。可以结合聊天历史理解上下文，但不要复述历史。";
 
 // VAD / 断句参数
 const VAD_THRESHOLD: f32 = 400.0; // RMS 阈值（PCM16）
 const SILENCE_MS: u128 = 650; // 静音多久判定一句话结束
 const MIN_SENTENCE_MS: u128 = 900; // 最短有效句长
-const MAX_SENTENCE_MS: u128 = 20_000; // 最长句长（超长强制断句）
+const MAX_SENTENCE_MS: u128 = 8_000; // 最长句长（连续说话 8s 强制断一句，会议模式边听边答）
 
 const FONT_DATA: &[u8] = include_bytes!("../fonts/ui.ttf");
 
@@ -60,7 +84,7 @@ const HISTORY_MAX: usize = 400;
 // 上下文窗口：chat 时带上最近多少条（滚动压缩，防上下文爆炸）
 const CONTEXT_MAX: usize = 6;
 // 一屏最多显示的气泡条数
-const MAX_BUBBLES: usize = 2;
+const MAX_BUBBLES: usize = 4;
 // 省电：无任何交互多少秒后自动退出（释放 wake lock，让系统深睡）
 const IDLE_EXIT_SECS: u64 = 120;
 // 偏好记忆条数上限
@@ -106,7 +130,6 @@ struct BubbleHit {
     idx: usize, // history 中的绝对索引
     y0: f32,
     y1: f32,
-    has_voice: bool,
 }
 
 struct Shared {
@@ -116,13 +139,18 @@ struct Shared {
     sentence: Mutex<Vec<u8>>, // 当前句子 PCM16 mono
     interrupt: AtomicBool,    // 播报被触摸/下键打断
     history: Mutex<Vec<Msg>>, // 聊天记忆
-    scroll: Mutex<usize>,     // 翻页偏移：0=最新，越大越早
+    scroll: Mutex<usize>,     // 滚动偏移（单位=消息条数）：0=最新，越大越早
     notice: Mutex<String>,    // 临时提示（错误等）
     screen_h: AtomicU32,      // 屏幕高度（用于翻页上下半屏判定）
     hist_path: String,                // 历史持久化路径
+    asr_handle: Mutex<Option<usize>>, // 本地 ASR 模型句柄（懒加载一次复用）
+    tts_handle: Mutex<Option<usize>>, // 本地 TTS 模型句柄（懒加载一次复用）
     activity: usize,                  // Activity 指针
     voice_req: Mutex<Option<String>>, // 点播请求：录音文件名
+    tts_req: Mutex<Option<String>>,   // 点播请求：要本地朗读的文字（AI 回复气泡）
     hits: Mutex<Vec<BubbleHit>>,      // 当前屏气泡命中区
+    touch_y: Mutex<f32>,              // 触摸按下 Y（区分点按/滑动翻页）
+    touch_moved: AtomicBool,          // 本次触摸是否已判定为滑动
     play_lock: Mutex<()>,             // 全局播放互斥，保证单声音
     prefs: Mutex<Vec<String>>,            // 偏好记忆(长期,不随历史裁剪)
     cache: Mutex<Vec<(String, String)>>,  // 问答缓存(归一化问题→答案)
@@ -149,9 +177,14 @@ impl Shared {
             notice: Mutex::new(String::new()),
             screen_h: AtomicU32::new(466),
             hist_path,
+            asr_handle: Mutex::new(None),
+            tts_handle: Mutex::new(None),
             activity,
             voice_req: Mutex::new(None),
+            tts_req: Mutex::new(None),
             hits: Mutex::new(Vec::new()),
+            touch_y: Mutex::new(0.0),
+            touch_moved: AtomicBool::new(false),
             play_lock: Mutex::new(()),
             prefs: Mutex::new(prefs),
             cache: Mutex::new(cache),
@@ -189,7 +222,14 @@ impl Shared {
             });
             if h.len() > HISTORY_MAX {
                 let drop = h.len() - HISTORY_MAX;
-                h.drain(0..drop);
+                let removed: Vec<Msg> = h.drain(0..drop).collect();
+                // 被裁掉的消息若带录音，同步删掉录音文件，防止 voice/ 目录无限堆积
+                for m in &removed {
+                    if let Some(a) = &m.audio {
+                        let p = format!("{}/{}", voice_dir(self), a);
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
             }
         }
         *self.scroll.lock().unwrap() = 0;
@@ -397,6 +437,7 @@ pub fn android_main(app: AndroidApp) {
 
     let shared = Arc::new(Shared::new(app.activity_as_ptr() as usize, hist_path));
     shared.touch();
+    clean_orphan_voices(&shared); // 启动清一次历史未引用的孤儿录音，防占满存储
 
     // 单 worker 串行队列（需求8/9/10：录音排队、只一个声音）
     let (tx, rx) = mpsc::channel::<(u64, Vec<u8>)>();
@@ -466,9 +507,7 @@ fn handle_input(app: &AndroidApp, shared: &Arc<Shared>) {
             InputStatus::Handled
         }
         InputEvent::MotionEvent(motion) => {
-            if let MotionAction::Down = motion.action() {
-                handle_touch(shared, &motion);
-            }
+            handle_motion(shared, &motion);
             InputStatus::Handled
         }
         _ => InputStatus::Unhandled,
@@ -505,49 +544,95 @@ fn toggle_talk(shared: &Arc<Shared>) {
     }
 }
 
-fn handle_touch(shared: &Arc<Shared>, motion: &MotionEvent) {
+// 滑动判定阈值（px）：位移超过即视为滑动翻页，否则是点按
+const SWIPE_PX: f32 = 70.0; // 约一条气泡高度：滑过一条才翻一条，跟手不飞
+
+fn handle_motion(shared: &Arc<Shared>, motion: &MotionEvent) {
     let y = motion.pointer_at_index(0).y();
-    // 播报中点击 = 立即打断
-    if shared.state() == ST_SPEAK {
-        shared.interrupt.store(true, Ordering::SeqCst);
-        log::info!("tap: interrupt playback");
-        return;
+    match motion.action() {
+        MotionAction::Down => {
+            *shared.touch_y.lock().unwrap() = y;
+            if shared.state() == ST_SPEAK {
+                // 播报中按下 = 立即打断，且标记已处理，不让 Up 再触发点按
+                shared.interrupt.store(true, Ordering::SeqCst);
+                shared.touch_moved.store(true, Ordering::SeqCst);
+                log::info!("tap: interrupt playback");
+            } else {
+                shared.touch_moved.store(false, Ordering::SeqCst);
+            }
+        }
+        MotionAction::Move => {
+            // 位移超阈值 = 滑动翻页：按方向滚「条」，连续滑动连续翻
+            let y0 = *shared.touch_y.lock().unwrap();
+            let dy = y - y0;
+            if dy.abs() >= SWIPE_PX {
+                shared.touch_moved.store(true, Ordering::SeqCst);
+                scroll_by(shared, if dy < 0.0 { 1 } else { -1 });
+                *shared.touch_y.lock().unwrap() = y; // 更新锚点
+            }
+        }
+        MotionAction::Up => {
+            // 全程没位移 = 点按：点气泡听/读，点空白翻页
+            if !shared.touch_moved.load(Ordering::SeqCst) {
+                handle_tap(shared, y);
+            }
+        }
+        _ => {}
     }
-    // 待机/聆听态：先判断是否点中语音气泡（有录音）→ 点播回放
+}
+
+// 滚动偏移（单位=消息条数）：0=最新，越大越早，带上下界钳制
+fn scroll_by(shared: &Arc<Shared>, delta: i32) {
+    let max = shared.history.lock().unwrap().len().saturating_sub(1);
+    let mut s = shared.scroll.lock().unwrap();
+    let new = (*s as i32 + delta).clamp(0, max as i32) as usize;
+    if new != *s {
+        *s = new;
+        log::info!("scroll -> {} (delta {})", *s, delta);
+    }
+}
+
+fn handle_tap(shared: &Arc<Shared>, y: f32) {
+    // 待机/聆听态：点中任意气泡即「听这段」——有录音回放录音，无录音(AI回复)用本地 TTS 重读文字。
+    // 只有点到气泡之间的空白才翻页，避免「想点历史反而跳走」。
     if shared.state() == ST_OFF || shared.state() == ST_LISTEN {
-        let hit_voice = {
+        let hit_idx = {
             let hits = shared.hits.lock().unwrap();
-            hits
-                .iter()
-                .find(|hb| hb.has_voice && y >= hb.y0 && y <= hb.y1)
-                .and_then(|hb| {
-                    let hh = shared.history.lock().unwrap();
-                    hh.get(hb.idx).and_then(|m| m.audio.clone())
-                })
+            hits.iter()
+                .find(|hb| y >= hb.y0 && y <= hb.y1)
+                .map(|hb| hb.idx)
         };
-        if let Some(name) = hit_voice {
-            *shared.voice_req.lock().unwrap() = Some(name);
-            shared.set_state(ST_SPEAK);
-            log::info!("tap: 点播语音气泡");
-            return;
+        if let Some(idx) = hit_idx {
+            let hit = {
+                let hh = shared.history.lock().unwrap();
+                hh.get(idx).map(|m| (m.audio.clone(), m.text.clone()))
+            };
+            if let Some((audio, text)) = hit {
+                match audio {
+                    Some(name) => {
+                        *shared.voice_req.lock().unwrap() = Some(name);
+                        log::info!("tap: 点播语音气泡");
+                    }
+                    None if !text.is_empty() => {
+                        *shared.tts_req.lock().unwrap() = Some(text);
+                        log::info!("tap: 点播文字气泡（本地朗读）");
+                    }
+                    _ => {
+                        // 空内容气泡，忽略本次点击，不翻页
+                        return;
+                    }
+                }
+                shared.set_state(ST_SPEAK);
+                return;
+            }
         }
     }
-    // 其他：上半屏向上翻（看更早），下半屏向下翻（回到更新）
+    // 点空白：上半屏向上翻（看更早），下半屏向下翻（回到更新）
     let h = shared.screen_h.load(Ordering::Relaxed) as f32;
     if h <= 0.0 {
         return;
     }
-    if y < h / 2.0 {
-        let mut s = shared.scroll.lock().unwrap();
-        *s += 1;
-        log::info!("scroll up -> {}", *s);
-    } else {
-        let mut s = shared.scroll.lock().unwrap();
-        if *s > 0 {
-            *s -= 1;
-        }
-        log::info!("scroll down -> {}", *s);
-    }
+    scroll_by(shared, if y < h / 2.0 { 1 } else { -1 });
 }
 
 // ============ 录音线程（常驻 + VAD，录音不中断）============
@@ -730,6 +815,7 @@ fn spawn_voice_player(shared: Arc<Shared>) {
 
 fn voice_player_loop(env: &mut jni::Env, shared: &Arc<Shared>) -> Result<(), AppErr> {
     loop {
+        // 优先回放用户语音气泡的录音
         let req = { shared.voice_req.lock().unwrap().take() };
         if let Some(name) = req {
             let path = format!("{}/{}", voice_dir(shared), name);
@@ -742,6 +828,25 @@ fn voice_player_loop(env: &mut jni::Env, shared: &Arc<Shared>) -> Result<(), App
                 }
                 _ => {
                     *shared.notice.lock().unwrap() = "录音文件已丢失".to_string();
+                    std::thread::sleep(Duration::from_secs(1));
+                    shared.notice.lock().unwrap().clear();
+                }
+            }
+            continue;
+        }
+        // 其次：点播 AI 回复气泡 → 本地 TTS 当场重读文字
+        let msg = { shared.tts_req.lock().unwrap().take() };
+        if let Some(text) = msg {
+            match tts_local(shared, &text) {
+                Ok(pcm) => {
+                    log::info!("点播朗读: {} 字", text.chars().count());
+                    shared.interrupt.store(false, Ordering::SeqCst);
+                    let _ = play_pcm_at(env, shared, &pcm, RATE_PLAY);
+                    shared.set_state(if shared.enabled() { ST_LISTEN } else { ST_OFF });
+                }
+                Err(e) => {
+                    log::info!("点播朗读失败: {}", e);
+                    *shared.notice.lock().unwrap() = "朗读失败".to_string();
                     std::thread::sleep(Duration::from_secs(1));
                     shared.notice.lock().unwrap().clear();
                 }
@@ -788,8 +893,12 @@ fn worker_loop(
 }
 
 fn net_pipeline(shared: &Shared, pcm: &[u8]) -> Result<(String, String, Vec<u8>), AppErr> {
-    let wav = pcm_to_wav(pcm, RATE_REC as u32);
-    let text = asr(&wav)?;
+    // 本地 SenseVoice 优先；模型未装/失败时回退云端
+    let text = asr_local(shared, pcm).or_else(|e| {
+        log::info!("本地识别不可用({})，回退云端", e);
+        let wav = pcm_to_wav(pcm, RATE_REC as u32);
+        asr(&wav)
+    })?;
     let text = text.trim().to_string();
     if text.is_empty() {
         return Err("没听清，请再说一次".into());
@@ -816,7 +925,11 @@ fn net_pipeline(shared: &Shared, pcm: &[u8]) -> Result<(String, String, Vec<u8>)
         r
     };
     log::info!("chat -> {}", reply);
-    let pcm_out = tts(&reply)?;
+    // 本地 VITS 朗读优先；模型未装/失败时回退云端 TTS
+    let pcm_out = tts_local(shared, &reply).or_else(|e| {
+        log::info!("本地朗读不可用({})，回退云端", e);
+        tts(&reply)
+    })?;
     Ok((text, reply, pcm_out))
 }
 
@@ -849,6 +962,27 @@ fn voice_dir(shared: &Shared) -> String {
     format!("{}/voice", dir)
 }
 
+// 清理「孤儿」录音：voice/ 目录里不在当前历史引用中的 *.wav 一律删除，
+// 覆盖历史被裁剪前异常退出、旧版本遗留等原因产生的文件，防止手表存储被占满。
+fn clean_orphan_voices(shared: &Shared) {
+    let dir = voice_dir(shared);
+    let keep: Vec<String> = {
+        let h = shared.history.lock().unwrap();
+        h.iter().filter_map(|m| m.audio.clone()).collect()
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.ends_with(".wav") && !keep.iter().any(|k| k == &name) {
+            if std::fs::remove_file(e.path()).is_ok() {
+                log::info!("清理孤儿录音: {}", name);
+            }
+        }
+    }
+}
+
 fn save_voice(shared: &Shared, pcm: &[u8]) -> Option<String> {
     let dir = voice_dir(shared);
     std::fs::create_dir_all(&dir).ok()?;
@@ -863,6 +997,140 @@ fn save_voice(shared: &Shared, pcm: &[u8]) -> Option<String> {
     let ms = pcm.len() * 1000 / (RATE_REC as usize * 2);
     log::info!("保存录音 {} ({}ms)", name, ms);
     Some(name)
+}
+
+// 本地离线 ASR：PCM16 mono → 文本。SenseVoice 模型只加载一次（约 18 秒），之后复用。
+// 模型目录 = history.json 同目录下的 asr/（含 model.int8.onnx 与 tokens.txt）。
+fn asr_local(shared: &Shared, pcm: &[u8]) -> Result<String, AppErr> {
+    let model_dir = shared
+        .hist_path
+        .rsplit_once('/')
+        .map(|(d, _)| format!("{}/asr", d))
+        .unwrap_or_else(|| "asr".to_string());
+    // 模型未安装时快速失败，让调用方回退云端（避免白等 18 秒加载）
+    if !std::path::Path::new(&format!("{}/model.int8.onnx", model_dir)).exists() {
+        return Err(AppErr("离线模型未安装".to_string()));
+    }
+    let mut guard = shared.asr_handle.lock().unwrap();
+    if guard.is_none() {
+        let c_dir = std::ffi::CString::new(model_dir.as_str())
+            .map_err(|_| AppErr("模型路径异常".to_string()))?;
+        log::info!("本地识别模型加载中（约 18 秒，仅一次）...");
+        let ptr = unsafe { sherpa_asr_new(c_dir.as_ptr(), 4) };
+        if ptr.is_null() {
+            drop(c_dir);
+            return Err(AppErr("本地识别模型加载失败".to_string()));
+        }
+        log::info!("本地识别模型加载完成");
+        *guard = Some(ptr as usize);
+    }
+    let handle = guard.unwrap() as *mut c_void;
+    drop(guard);
+
+    // PCM16 → float [-1,1]
+    let samples: Vec<f32> = pcm
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        .collect();
+    if samples.is_empty() {
+        return Err("没录到声音".into());
+    }
+    let p = unsafe {
+        sherpa_asr_transcribe(handle, samples.as_ptr(), samples.len() as c_int, RATE_REC)
+    };
+    if p.is_null() {
+        return Err(AppErr("本地识别失败".to_string()));
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().to_string();
+    unsafe { sherpa_asr_free_text(p) };
+    Ok(text)
+}
+
+// 本地离线 TTS：文本 → RATE_PLAY(=24000)Hz 16bit 单声道 PCM。模型只加载一次，之后复用。
+// 模型目录 = history.json 同目录下的 tts/（含 VITS onnx + tokens + lexicon + 3 个 FST，音色可换）。
+fn tts_local(shared: &Shared, text: &str) -> Result<Vec<u8>, AppErr> {
+    let model_dir = shared
+        .hist_path
+        .rsplit_once('/')
+        .map(|(d, _)| format!("{}/tts", d))
+        .unwrap_or_else(|| "tts".to_string());
+    // 模型未安装时快速失败，让调用方回退云端（目录里没有 .onnx 即视为未装）
+    let has_onnx = std::fs::read_dir(&model_dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .any(|e| e.path().extension().map_or(false, |x| x == "onnx"))
+        })
+        .unwrap_or(false);
+    if !has_onnx {
+        return Err(AppErr("离线朗读模型未安装".to_string()));
+    }
+    let mut guard = shared.tts_handle.lock().unwrap();
+    if guard.is_none() {
+        let c_dir = std::ffi::CString::new(model_dir.as_str())
+            .map_err(|_| AppErr("模型路径异常".to_string()))?;
+        log::info!("本地朗读模型加载中（仅一次）...");
+        let ptr = unsafe { sherpa_tts_new(c_dir.as_ptr(), 2) };
+        if ptr.is_null() {
+            drop(c_dir);
+            return Err(AppErr("本地朗读模型加载失败".to_string()));
+        }
+        log::info!("本地朗读模型加载完成");
+        *guard = Some(ptr as usize);
+    }
+    // 持锁到函数结束：TTS 句柄非线程安全，回答合成与点播合成并发会污染输出；
+    // 锁在这里让「生成」串行化（不 drop(guard)，guard 活到本函数返回）
+    let handle = guard.unwrap() as *mut c_void;
+
+    let c_text = std::ffi::CString::new(text).map_err(|_| AppErr("朗读文本异常".to_string()))?;
+    let mut n: c_int = 0;
+    let mut rate: c_int = 0;
+    let p = unsafe { sherpa_tts_generate(handle, c_text.as_ptr(), 1.0, &mut n, &mut rate) };
+    if n <= 0 {
+        if !p.is_null() {
+            unsafe { sherpa_tts_free_samples(p) };
+        }
+        return Err(AppErr("本地朗读生成失败".to_string()));
+    }
+    let samples = unsafe { std::slice::from_raw_parts(p, n as usize) };
+    let out = float_to_pcm(samples, rate as usize, RATE_PLAY as usize);
+    log::info!(
+        "本地朗读 {} 字 {}Hz→{}Hz {}ms",
+        text.chars().count(),
+        rate,
+        RATE_PLAY,
+        out.len() * 1000 / (RATE_PLAY as usize * 2)
+    );
+    unsafe { sherpa_tts_free_samples(p) };
+    Ok(out)
+}
+
+// float 样本（任意采样率）→ target_rate 16bit 单声道 PCM（线性插值重采样）
+fn float_to_pcm(samples: &[f32], src_rate: usize, dst_rate: usize) -> Vec<u8> {
+    if samples.is_empty() || src_rate == 0 {
+        return Vec::new();
+    }
+    fn clamp(v: f32) -> i16 {
+        (v.clamp(-1.0, 1.0) * 32767.0) as i16
+    }
+    if src_rate == dst_rate {
+        let mut pcm = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            pcm.extend_from_slice(&clamp(s).to_le_bytes());
+        }
+        return pcm;
+    }
+    let n = samples.len();
+    let out_n = n * dst_rate / src_rate;
+    let mut pcm = Vec::with_capacity(out_n * 2);
+    for k in 0..out_n {
+        let pos = (k as f64) * (src_rate as f64) / (dst_rate as f64);
+        let i0 = pos as usize;
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = (pos - i0 as f64) as f32;
+        let y = samples[i0] * (1.0 - frac) + samples[i1] * frac;
+        pcm.extend_from_slice(&clamp(y).to_le_bytes());
+    }
+    pcm
 }
 
 fn asr(wav: &[u8]) -> Result<String, AppErr> {
@@ -1144,7 +1412,9 @@ fn play_pcm_at(
     )?;
     env.call_method(&at, jni_str!("play"), jni_sig!("()V"), &[])?;
 
-    let frame = rate as usize * 2 / 10; // 100ms
+    // 每帧 50ms：写一帧等一帧，让 AudioTrack 边写边播同步消耗，
+    // 循环结束时正好播完，杜绝「写完整段立即 stop 丢掉尾巴」造成的播报不完整/串句。
+    let frame = (rate as usize * 2 / 20).max(1); // 50ms 字节数
     let mut off = 0usize;
     while off < pcm.len() {
         if shared.interrupt.load(Ordering::SeqCst) {
@@ -1168,6 +1438,9 @@ fn play_pcm_at(
             ],
         )?;
         off = end;
+        // 按这段音频的真实时长睡眠，让播放与写入同步（播完一帧才写下一帧）
+        let ms = chunk.len() as u64 * 1000 / (rate as u64 * 2);
+        std::thread::sleep(Duration::from_millis(ms.max(1)));
     }
 
     env.call_method(&at, jni_str!("stop"), jni_sig!("()V"), &[])?;
@@ -1338,7 +1611,7 @@ fn draw_frame(
 
     // 3. 顶部提示（下键切换）＋ 标题
     let hint = if state == ST_OFF {
-        "按手表下键开始对讲"
+        "按手表下键开始对讲｜点上半屏翻历史"
     } else {
         "按手表下键停止"
     };
@@ -1358,7 +1631,13 @@ fn draw_frame(
     let hist = shared.history.lock().unwrap();
     let scroll = *shared.scroll.lock().unwrap();
     let total = hist.len();
-    let end = total.saturating_sub(scroll * MAX_BUBBLES);
+    // 翻页位置指示：向上翻过 scroll 条时，顶部显示「↑ n/总数」，帮看清翻到哪
+    if scroll > 0 && total > 0 {
+        let ind = format!("↑ {}/{}", scroll, total);
+        let iw = text_width(font(), PxScale::from(20.0), &ind);
+        blit_text(bytes, w, h, stride, &ind, cx - iw / 2.0, 42.0, 20.0, (200, 210, 225));
+    }
+    let end = total.saturating_sub(scroll); // scroll = 从底部往上偏移的消息条数（连续滚动）
     let start = end.saturating_sub(MAX_BUBBLES);
     let slice: Vec<Msg> = hist[start..end].to_vec();
     let max_w = (w as f32) * 0.74;
@@ -1380,7 +1659,6 @@ fn draw_frame(
             idx: start + i,
             y0: top,
             y1: prev_bottom,
-            has_voice: msg.audio.is_some(),
         });
         bottom = top - 8.0;
     }

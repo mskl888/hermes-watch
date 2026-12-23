@@ -6,3 +6,7 @@
 
 # 本地签名密钥
 debug.keystore
+
+# 第三方预编译 .so（sherpa-onnx / onnxruntime，从官方 release 下载）；
+# 自编的 libsherpa_wrap.so 也由 build_apk.sh 从 jni/ 源码编译，不入仓库
+/jni-lib/

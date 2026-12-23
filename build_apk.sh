@@ -17,20 +17,27 @@ JAVA="$HOME/.local/android/jre/jdk-17.0.21.1+2-jre/bin/java"
 KEYTOOL="$HOME/.local/android/jre/jdk-17.0.21.1+2-jre/bin/keytool"
 ABI=armeabi-v7a
 
-# 1. 交叉编译 .so
+# 1. 交叉编译 sherpa-onnx C 包装层（本地离线 ASR，jni/sherpa_wrap.c）
+CLANG="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi29-clang"
+mkdir -p "jni-lib/$ABI"
+"$CLANG" -shared -fPIC -O2 -std=c11 -I jni -o "jni-lib/$ABI/libsherpa_wrap.so" \
+  jni/sherpa_wrap.c -L"jni-lib/$ABI" -lsherpa-onnx-c-api
+
+# 2. 交叉编译 .so
 source "$HOME/.cargo/env"
 export ANDROID_NDK_HOME="$NDK_HOME"
 cargo ndk -P 29 -t "$ABI" -o target/android build --release
 
-# 2. 组装 APK 目录
+# 3. 组装 APK 目录
 rm -rf stage && mkdir -p "stage/lib/$ABI"
 cp "target/android/$ABI/libhermes_watch.so" "stage/lib/$ABI/"
+cp "jni-lib/$ABI/libsherpa_wrap.so" "jni-lib/$ABI/libsherpa-onnx-c-api.so" "jni-lib/$ABI/libonnxruntime.so" "stage/lib/$ABI/"
 
 # 3. aapt2 链接 manifest
 "$BT/aapt2" link -o stage/app.apk -I "$AJAR" --manifest AndroidManifest.xml
 
 # 4. 塞入 .so
-(cd stage && zip -q app.apk "lib/$ABI/libhermes_watch.so")
+(cd stage && zip -q app.apk "lib/$ABI/"*.so)
 
 # 5. zipalign
 "$BT/zipalign" -f 4 stage/app.apk stage/aligned.apk
