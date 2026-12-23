@@ -1,5 +1,5 @@
 //! Hermes 手表语音对讲客户端 —— 连续对讲 + 聊天记忆
-//! 链路：持续录音 + VAD 静音断句 → 排队 → DeepSeek ASR → chat（带历史上下文）→ TTS → 蓝牙耳机播报
+//! 链路：持续录音 + VAD 静音断句 → 排队 → 火山 ASR（音频理解）→ chat（带历史上下文）→ 火山 TTS（文生音频）→ 蓝牙耳机播报
 //! 界面：圆屏气泡聊天（用户/ AI 两色交替）+ 右下角状态点 + 可上下翻页
 //! 全程纯 Rust + JNI（AudioRecord / AudioTrack / AudioManager SCO / ab_glyph）。
 //! 单进程单 worker：录音输入不中断、句子排队串行处理，保证永远只有一个声音。
@@ -20,12 +20,21 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ============ 配置 ============
-const API_KEY: &str = env!("WATCH_API_KEY"); // 编译期注入，勿写入源码或日志
-const ASR_URL: &str = "https://api.deepseek.com/v1/tools/asr";
-const TTS_URL: &str = "https://api.deepseek.com/v1/tools/tts";
-const CHAT_URL: &str = "https://api.deepseek.com/chat/completions";
-const MODEL: &str = "deepseek-flash";
-const VOICE_ID: &str = "stella";
+const ARK_KEY: &str = env!("WATCH_ARK_KEY"); // 火山方舟 key（chat/ASR/TTS 全用），编译期注入勿写源码
+const ARK_CHAT_URL: &str = "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
+const ARK_CONTENTS_URL: &str = "https://ark.cn-beijing.volces.com/api/v3/contents/generations";
+const ASR_MODEL: &str = "doubao-seed-2-2-turbo-261215"; // 听写（音频理解）模型
+const TTS_MODEL: &str = "doubao-seed-audio-1-5-261128"; // 朗读（文生音频）模型
+// 模型池：靠前的先吃免费额度；某模型额度/余额耗尽自动切下一个；最后落到最便宜的兜底
+const MODEL_POOL: &[&str] = &[
+    "doubao-seed-2-0-mini-260428", // 豆包 mini（免费额度 + 最便宜豆包）
+    "doubao-seed-2-1-lite-260915", // 豆包 lite（免费额度）
+    "doubao-seed-2-2-turbo-261215", // 豆包 turbo（免费额度）
+    "doubao-seed-2-1-turbo-260628", // 豆包 turbo 2.1（免费额度）
+    "doubao-seed-2-0-lite-260428", // 豆包 2.0 lite
+    "deepseek-v4-1-flash-economy-261214", // DeepSeek 经济版（最便宜但能用）
+];
+static CUR_MODEL: AtomicU32 = AtomicU32::new(0); // 当前可用模型索引，跳过已耗尽的前缀
 const RATE_REC: i32 = 16000; // 录音采样率
 const RATE_PLAY: i32 = 24000; // TTS PCM 采样率
 
@@ -52,6 +61,12 @@ const HISTORY_MAX: usize = 400;
 const CONTEXT_MAX: usize = 6;
 // 一屏最多显示的气泡条数
 const MAX_BUBBLES: usize = 2;
+// 省电：无任何交互多少秒后自动退出（释放 wake lock，让系统深睡）
+const IDLE_EXIT_SECS: u64 = 120;
+// 偏好记忆条数上限
+const PREFS_MAX: usize = 20;
+// 问答缓存条数上限
+const CACHE_MAX: usize = 50;
 
 #[derive(Debug)]
 struct AppErr(String);
@@ -109,11 +124,20 @@ struct Shared {
     voice_req: Mutex<Option<String>>, // 点播请求：录音文件名
     hits: Mutex<Vec<BubbleHit>>,      // 当前屏气泡命中区
     play_lock: Mutex<()>,             // 全局播放互斥，保证单声音
+    prefs: Mutex<Vec<String>>,            // 偏好记忆(长期,不随历史裁剪)
+    cache: Mutex<Vec<(String, String)>>,  // 问答缓存(归一化问题→答案)
+    last_active: AtomicU64,               // 最后交互 unix 秒(省电退出用)
+    prefs_path: String,
+    cache_path: String,
 }
 
 impl Shared {
     fn new(activity: usize, hist_path: String) -> Self {
         let history = load_history(&hist_path);
+        let prefs_path = hist_path.replace("history.json", "prefs.json");
+        let cache_path = hist_path.replace("history.json", "cache.json");
+        let prefs = load_lines(&prefs_path);
+        let cache = load_cache(&cache_path);
         Self {
             state: AtomicU8::new(ST_OFF),
             enabled: AtomicBool::new(false),
@@ -129,6 +153,11 @@ impl Shared {
             voice_req: Mutex::new(None),
             hits: Mutex::new(Vec::new()),
             play_lock: Mutex::new(()),
+            prefs: Mutex::new(prefs),
+            cache: Mutex::new(cache),
+            last_active: AtomicU64::new(now_secs()),
+            prefs_path,
+            cache_path,
         }
     }
     fn state(&self) -> u8 {
@@ -201,6 +230,49 @@ impl Shared {
             let _ = std::fs::write(&md_path, md);
         }
     }
+
+    // 记录一次交互（省电：无交互计时归零）
+    fn touch(&self) {
+        self.last_active.store(now_secs(), Ordering::SeqCst);
+    }
+    fn idle_secs(&self) -> u64 {
+        now_secs().saturating_sub(self.last_active.load(Ordering::SeqCst))
+    }
+
+    // 偏好记忆：记住用户「记住/以后/希望」开头的表达
+    fn remember_pref(&self, text: &str) {
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        let mut p = self.prefs.lock().unwrap();
+        if !p.iter().any(|x| x == t) {
+            p.push(t.to_string());
+            if p.len() > PREFS_MAX {
+                p.remove(0);
+            }
+            save_lines(&self.prefs_path, &p);
+        }
+    }
+
+    // 问答缓存
+    fn query_cache(&self, q: &str) -> Option<String> {
+        let key = normalize(q);
+        let c = self.cache.lock().unwrap();
+        c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+    }
+    fn store_cache(&self, q: &str, a: &str) {
+        let key = normalize(q);
+        let mut c = self.cache.lock().unwrap();
+        if let Some(pos) = c.iter().position(|(k, _)| *k == key) {
+            c.remove(pos);
+        }
+        c.push((key, a.to_string()));
+        if c.len() > CACHE_MAX {
+            c.remove(0);
+        }
+        save_cache(&self.cache_path, &c);
+    }
 }
 
 fn load_history(path: &str) -> Vec<Msg> {
@@ -228,6 +300,67 @@ fn load_history(path: &str) -> Vec<Msg> {
         }
     }
     out
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// 归一化问题文本（去空白，提高缓存命中）
+fn normalize(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn load_lines(path: &str) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|d| d.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+fn save_lines(path: &str, v: &[String]) {
+    let _ = std::fs::write(path, v.join("\n"));
+}
+
+fn load_cache(path: &str) -> Vec<(String, String)> {
+    let data = match std::fs::read_to_string(path) {
+        Ok(d) => d,
+        Err(_) => return Vec::new(),
+    };
+    let v: serde_json::Value = match serde_json::from_str(&data) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = v.as_array() {
+        for it in arr {
+            if let (Some(q), Some(a)) = (it[0].as_str(), it[1].as_str()) {
+                out.push((q.to_string(), a.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn save_cache(path: &str, c: &[(String, String)]) {
+    let arr: Vec<serde_json::Value> = c
+        .iter()
+        .map(|(q, a)| serde_json::json!([q, a]))
+        .collect();
+    if let Ok(s) = serde_json::to_string(&arr) {
+        let _ = std::fs::write(path, s);
+    }
+}
+
+// 是否「偏好指令」：记住/以后/我希望 开头，或含「以后都/以后别/以后总是」
+fn is_pref_cmd(text: &str) -> bool {
+    let t = text.trim();
+    ["记住", "请记住", "以后", "我希望"]
+        .iter()
+        .any(|p| t.starts_with(p))
+        || ["以后都", "以后别", "以后总是"].iter().any(|p| t.contains(p))
 }
 
 // ============ 字体（懒初始化）============
@@ -263,6 +396,7 @@ pub fn android_main(app: AndroidApp) {
     log::info!("hist_path: {}", hist_path);
 
     let shared = Arc::new(Shared::new(app.activity_as_ptr() as usize, hist_path));
+    shared.touch();
 
     // 单 worker 串行队列（需求8/9/10：录音排队、只一个声音）
     let (tx, rx) = mpsc::channel::<(u64, Vec<u8>)>();
@@ -303,12 +437,18 @@ pub fn android_main(app: AndroidApp) {
         if let Some(w) = app.native_window() {
             render(&w, &shared);
         }
+        // 省电：无交互超时自动退出（释放 wake lock，进程结束）
+        if shared.idle_secs() > IDLE_EXIT_SECS {
+            log::info!("空闲 {}s 无交谈，自动退出省电", IDLE_EXIT_SECS);
+            std::process::exit(0);
+        }
     }
     log::info!("android_main exit");
 }
 
 // ============ 输入：按键 = 启动/停止；触摸 = 打断 / 翻页 ============
 fn handle_input(app: &AndroidApp, shared: &Arc<Shared>) {
+    shared.touch();
     let mut iter = match app.input_events_iter() {
         Ok(i) => i,
         Err(_) => return,
@@ -624,6 +764,7 @@ fn worker_loop(
         if !shared.enabled() {
             continue;
         }
+        shared.touch(); // 有语音进来，交互计时归零
         shared.set_state(ST_THINK);
         match net_pipeline(shared, &pcm) {
             Ok((text, reply, pcm_out)) => {
@@ -654,12 +795,26 @@ fn net_pipeline(shared: &Shared, pcm: &[u8]) -> Result<(String, String, Vec<u8>)
         return Err("没听清，请再说一次".into());
     }
     log::info!("ASR -> {}", text);
+    // 偏好记忆：识别「记住/以后/希望」开头的话，长期记下
+    if is_pref_cmd(&text) {
+        shared.remember_pref(&text);
+        log::info!("记住偏好: {}", text);
+    }
     // 上下文：滚动窗口取最近 N 条（需求6：压缩上下文防爆炸）
     let ctx: Vec<Msg> = {
         let h = shared.history.lock().unwrap();
         h.iter().rev().take(CONTEXT_MAX).rev().cloned().collect()
     };
-    let reply = chat(&text, &ctx)?;
+    // 问答缓存：命中直接答本地，省一次 chat 网络往返
+    let reply = if let Some(a) = shared.query_cache(&text) {
+        log::info!("cache hit -> 本地回答");
+        a
+    } else {
+        let prefs = shared.prefs.lock().unwrap().clone();
+        let r = chat(&text, &ctx, &prefs)?;
+        shared.store_cache(&text, &r);
+        r
+    };
     log::info!("chat -> {}", reply);
     let pcm_out = tts(&reply)?;
     Ok((text, reply, pcm_out))
@@ -711,73 +866,233 @@ fn save_voice(shared: &Shared, pcm: &[u8]) -> Option<String> {
 }
 
 fn asr(wav: &[u8]) -> Result<String, AppErr> {
-    let boundary = "HermesWatchBoundary7";
-    let mut body = Vec::with_capacity(wav.len() + 256);
-    body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
-    body.extend_from_slice(b"Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n");
-    body.extend_from_slice(b"Content-Type: audio/wav\r\n\r\n");
-    body.extend_from_slice(wav);
-    body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
-
-    let resp = ureq::post(ASR_URL)
-        .set("Authorization", &format!("Bearer {}", API_KEY))
-        .set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={}", boundary),
-        )
-        .timeout(Duration::from_secs(60))
-        .send_bytes(&body)
+    let b64 = base64_encode(wav);
+    let body = serde_json::json!({
+        "model": ASR_MODEL,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}},
+                {"type": "text", "text": "请识别音频内容，只返回识别出的文字，不要解释"}
+            ]
+        }]
+    });
+    let resp = ureq::post(ARK_CHAT_URL)
+        .set("Authorization", &format!("Bearer {}", ARK_KEY))
+        .set("Content-Type", "application/json")
+        .timeout(Duration::from_secs(120))
+        .send_bytes(body.to_string().as_bytes())
         .map_err(|e| format!("ASR 网络: {}", e))?;
+    let status = resp.status();
     let txt = resp.into_string().map_err(|e| format!("ASR 读取: {}", e))?;
+    if status != 200 {
+        return Err(AppErr(format!("ASR HTTP {}: {}", status, txt)));
+    }
     let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| format!("ASR json: {}", e))?;
-    Ok(v["text"].as_str().unwrap_or("").to_string())
+    Ok(v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string())
 }
 
-fn chat(text: &str, history: &[Msg]) -> Result<String, AppErr> {
+fn chat(text: &str, history: &[Msg], prefs: &[String]) -> Result<String, AppErr> {
+    // 自适应提示词：基础提示 + 已记住的偏好注入
+    let mut sys = SYSTEM_PROMPT.to_string();
+    if !prefs.is_empty() {
+        sys.push_str("\n\n务必遵守用户此前明确提出的这些偏好：");
+        for p in prefs {
+            sys.push_str(&format!("\n- {}", p));
+        }
+    }
     let mut messages: Vec<serde_json::Value> = Vec::new();
-    messages.push(serde_json::json!({"role": "system", "content": SYSTEM_PROMPT}));
+    messages.push(serde_json::json!({"role": "system", "content": sys}));
     for m in history {
         let role = if m.role == 0 { "user" } else { "assistant" };
         messages.push(serde_json::json!({"role": role, "content": m.text}));
     }
     messages.push(serde_json::json!({"role": "user", "content": text}));
 
-    let body = serde_json::json!({
-        "model": MODEL,
-        "messages": messages,
-    });
-    let resp = ureq::post(CHAT_URL)
-        .set("Authorization", &format!("Bearer {}", API_KEY))
+    // 从当前索引开始依次尝试：某模型额度/余额耗尽就自动切下一个，全部耗尽则报告请充值
+    let mut last_quota: Option<String> = None;
+    let start = CUR_MODEL.load(Ordering::Relaxed) as usize;
+    for i in 0..MODEL_POOL.len() {
+        let idx = (start + i) % MODEL_POOL.len();
+        let model = MODEL_POOL[idx];
+        log::info!("chat 模型[{}/{}] {}", idx + 1, MODEL_POOL.len(), model);
+        match chat_one(model, &messages) {
+            Ok(c) => {
+                CUR_MODEL.store(idx as u32, Ordering::Relaxed);
+                return Ok(c);
+            }
+            Err(e) if e.0.starts_with("QUOTA:") => {
+                log::info!("模型 {} 额度不足，切下一个", model);
+                last_quota = Some(e.0);
+                continue;
+            }
+            Err(e) => return Err(e), // 非额度错误（网络/格式）不再切换
+        }
+    }
+    Err(AppErr(
+        last_quota.unwrap_or_else(|| "所有模型额度均已用尽，请充值".to_string()),
+    ))
+}
+
+fn chat_one(model: &str, messages: &[serde_json::Value]) -> Result<String, AppErr> {
+    let body = serde_json::json!({"model": model, "messages": messages});
+    let resp = ureq::post(ARK_CHAT_URL)
+        .set("Authorization", &format!("Bearer {}", ARK_KEY))
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(120))
         .send_bytes(body.to_string().as_bytes())
         .map_err(|e| format!("chat 网络: {}", e))?;
+    let status = resp.status();
     let txt = resp.into_string().map_err(|e| format!("chat 读取: {}", e))?;
+    if status != 200 {
+        let lower = txt.to_lowercase();
+        let is_quota = lower.contains("quota")
+            || lower.contains("balance")
+            || lower.contains("insufficient")
+            || lower.contains("billing")
+            || lower.contains("额度")
+            || lower.contains("余额")
+            || lower.contains("欠费")
+            || lower.contains("not found")
+            || lower.contains("not_found")
+            || lower.contains("未开通")
+            || lower.contains("不存在")
+            || lower.contains("model not");
+        if is_quota {
+            return Err(AppErr(format!("QUOTA:{} | HTTP {} | {}", model, status, txt)));
+        }
+        return Err(AppErr(format!("chat HTTP {}: {}", status, txt)));
+    }
     let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| format!("chat json: {}", e))?;
     v["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.to_string())
-        .ok_or_else(|| "chat 无回复".into())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AppErr("chat 无回复".to_string()))
 }
 
 fn tts(text: &str) -> Result<Vec<u8>, AppErr> {
     let body = serde_json::json!({
-        "text": text,
-        "voice_id": VOICE_ID,
-        "format": "pcm",
-        "filter_markdown": true,
+        "model": TTS_MODEL,
+        "content": [{"type": "text", "text": format!("用自然清晰的普通话女声朗读，不要背景音乐，不要音效：{}", text)}],
+        "output_format": "wav"
     });
-    let resp = ureq::post(TTS_URL)
-        .set("Authorization", &format!("Bearer {}", API_KEY))
+    let resp = ureq::post(ARK_CONTENTS_URL)
+        .set("Authorization", &format!("Bearer {}", ARK_KEY))
         .set("Content-Type", "application/json")
-        .timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(120))
         .send_bytes(body.to_string().as_bytes())
         .map_err(|e| format!("TTS 网络: {}", e))?;
-    let mut out = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut out)
-        .map_err(|e| format!("TTS 读取: {}", e))?;
-    Ok(out)
+    let status = resp.status();
+    let txt = resp.into_string().map_err(|e| format!("TTS 读取: {}", e))?;
+    if status != 200 {
+        return Err(AppErr(format!("TTS HTTP {}: {}", status, txt)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| format!("TTS json: {}", e))?;
+    let url = v["content"]["audios"][0]["url"]
+        .as_str()
+        .ok_or_else(|| AppErr("TTS 无音频链接".to_string()))?;
+    let resp2 = ureq::get(url)
+        .timeout(Duration::from_secs(60))
+        .call()
+        .map_err(|e| format!("TTS 下载: {}", e))?;
+    let mut wav = Vec::new();
+    resp2
+        .into_reader()
+        .read_to_end(&mut wav)
+        .map_err(|e| format!("TTS 下载读取: {}", e))?;
+    wav_to_mono_pcm(&wav, RATE_PLAY as usize)
+}
+
+// base64 编码（标准，不引第三方库，保持体积小）
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len() * 4 / 3 + 4);
+    for c in data.chunks(3) {
+        let n = c.len();
+        let v = ((c[0] as u32) << 16)
+            | (if n > 1 { (c[1] as u32) << 8 } else { 0 })
+            | (if n > 2 { c[2] as u32 } else { 0 });
+        out.push(T[(v >> 18) as usize & 63] as char);
+        out.push(T[(v >> 12) as usize & 63] as char);
+        out.push(if n > 1 { T[(v >> 6) as usize & 63] as char } else { '=' });
+        out.push(if n > 2 { T[v as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+// 多声道/任意采样率 wav -> target_rate 单声道 16bit PCM
+fn wav_to_mono_pcm(wav: &[u8], target_rate: usize) -> Result<Vec<u8>, AppErr> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return Err(AppErr("TTS 音频格式异常".to_string()));
+    }
+    let channels = u16::from_le_bytes([wav[22], wav[23]]) as usize;
+    let rate = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]) as usize;
+    let bits = u16::from_le_bytes([wav[34], wav[35]]) as usize;
+    // 定位 data chunk
+    let mut off = 12usize;
+    let mut data_len = 0usize;
+    while off + 8 <= wav.len() {
+        let id = &wav[off..off + 4];
+        let sz = u32::from_le_bytes([wav[off + 4], wav[off + 5], wav[off + 6], wav[off + 7]]) as usize;
+        if id == b"data" {
+            data_len = sz;
+            off += 8;
+            break;
+        }
+        off += 8 + sz;
+    }
+    if bits != 16 || rate == 0 || channels == 0 || data_len == 0 {
+        return Err(AppErr("TTS 音频参数异常".to_string()));
+    }
+    let end = (off + data_len).min(wav.len());
+    let data = &wav[off..end];
+    let frame_bytes = channels * 2;
+    let n_frames = data.len() / frame_bytes;
+    if n_frames == 0 {
+        return Ok(Vec::new());
+    }
+    // 多声道平均成单声道
+    let mono: Vec<i16> = if channels == 1 {
+        data.chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    } else {
+        (0..n_frames)
+            .map(|i| {
+                let f = &data[i * frame_bytes..(i + 1) * frame_bytes];
+                let mut acc: i32 = 0;
+                for ch in 0..channels {
+                    acc += i16::from_le_bytes([f[ch * 2], f[ch * 2 + 1]]) as i32;
+                }
+                (acc / channels as i32) as i16
+            })
+            .collect()
+    };
+    if rate == target_rate {
+        let mut pcm = Vec::with_capacity(mono.len() * 2);
+        for s in mono {
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        return Ok(pcm);
+    }
+    // 重采样（线性插值）
+    let n = mono.len();
+    let out_n = n * target_rate / rate;
+    let mut pcm = Vec::with_capacity(out_n * 2);
+    for k in 0..out_n {
+        let pos = (k as f64) * (rate as f64) / (target_rate as f64);
+        let i0 = pos as usize;
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = (pos - i0 as f64) as f32;
+        let y = mono[i0] as f32 * (1.0 - frac) + mono[i1] as f32 * frac;
+        pcm.extend_from_slice(&(y as i16).to_le_bytes());
+    }
+    Ok(pcm)
 }
 
 // ============ 播放（蓝牙 SCO + 可打断）============

@@ -1,12 +1,12 @@
 #!/bin/bash
 # 编译 + 打包 + 签名 Hermes 手表 APK（armeabi-v7a / API 29）
-# 用法: WATCH_API_KEY=你的key ./build_apk.sh
+# 用法: WATCH_ARK_KEY=你的火山key ./build_apk.sh
 set -e
 cd "$(dirname "$0")"
 
-if [ -z "$WATCH_API_KEY" ]; then
-  echo "错误：请先设置 WATCH_API_KEY 环境变量（DeepSeek API key）" >&2
-  echo "用法: WATCH_API_KEY=sk-xxx ./build_apk.sh" >&2
+if [ -z "$WATCH_ARK_KEY" ]; then
+  echo "错误：请先设置 WATCH_ARK_KEY 环境变量（火山方舟 key，chat/ASR/TTS 全用）" >&2
+  echo "用法: WATCH_ARK_KEY=ark-xxx ./build_apk.sh" >&2
   exit 1
 fi
 
